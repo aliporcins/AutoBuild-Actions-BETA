@@ -17,11 +17,18 @@ local TMPFILE = "/etc/sing-box/.config.json.tmp"
 local CHECKOUT = "/tmp/sing-box-check.out"
 local MAX_CONFIG = 524288  -- 512 KiB（新配置约 108KB）
 local CLASH_API = "127.0.0.1:9090"
+local PROXIES_CACHE = "/tmp/sb-proxies-cache.json"  -- /proxies 短期缓存（O2：TTL 10 秒；一次打开页面里 page 请求与 traffic 轮询共用一次下载+解析）
+local PROXIES_TTL = 10
 local MANUAL_TAG = "manual"  -- 手动锁定 selector 的 tag
 local MANUAL_STATE = "/etc/sing-box/manual-lock.json"  -- 锁定前原出口备份（恢复用）
 local SCHEME_TAG = "scheme"  -- 方案 A/B selector 的 tag（不重启切换方案用）
 local LAT_CACHE = "/tmp/sing-box-latency.json"  -- 延迟缓存（异步刷新，页面不阻塞）
 local LAT_LOCK = "/tmp/sing-box-latency.lock"  -- 延迟后台刷新锁（防并发，30 秒过期）
+local HEALTH_CACHE = "/tmp/sb-health-cache.json"  -- 网络健康探针缓存（异步刷新，页面不阻塞）
+local HEALTH_LOCK = "/tmp/sb-health.lock"  -- 健康探针后台刷新锁（防并发，30 秒过期）
+local HEALTH_TMP = "/tmp/sb-health-"
+local HEALTH_DONE = "/tmp/sb-health-done"
+local HEALTH_TTL = 60  -- 健康缓存有效期 60 秒（traffic 10 秒轮询带回，过期才重测）
 local PING_CACHE = "/tmp/sing-box-ping-cache.json"  -- ping 兜底缓存：节点无代理延迟时显示服务器 ICMP ping（仅供参考，不代表节点可用）
 local PING_LOCK = "/tmp/sing-box-ping.lock"  -- ping 后台刷新锁（防并发，30 秒过期）
 local PING_LIST = "/tmp/sing-box-ping-list"  -- ping 清单（每行一个 server，与临时文件序号对应；注意：不能用 /tmp/sb-ping- 前缀，否则会被触发时的 rm -f /tmp/sb-ping-* 误删，2026-11-30 实测）
@@ -90,6 +97,57 @@ local function urldecode(s)
 	return s
 end
 
+-- ---------- 单次请求内解析缓存（O3） ----------
+-- LuCI 每个 HTTP 请求都在全新的 Lua 虚拟机里跑本文件，chunk 级局部变量只在
+-- 当次请求内有效；用它们缓存已解析的 config.json / nodes.json，一次请求
+-- 只解析一次，跨请求不会串数据（新请求重新加载本文件，缓存为空）。
+-- 写路径会清掉对应缓存（save_config_checked 清配置缓存、写 nodes.json 处清
+-- 节点缓存），后续读取重新解析磁盘文件，与改前行为一致。
+-- 注意：以下辅助是全局函数（非 local），因 action() 的 upvalue 已满
+-- （文件内三处注释分别记 58/60、59/60、“已满 60”），再加 local 会超限；
+-- 全局函数不占 upvalue（同 sub_ua_arg / trigger_ping_refresh 的写法）。
+local _req_cfg = nil
+local _req_cfg_loaded = false
+local _req_cfg_text = nil
+local _req_nodes = nil
+local _req_nodes_loaded = false
+local _req_submap = nil
+
+function req_config()
+	if not _req_cfg_loaded then
+		_req_cfg = read_json(CONFFILE)
+		_req_cfg_loaded = true
+	end
+	return _req_cfg
+end
+
+function req_config_text()
+	if _req_cfg_text == nil then
+		_req_cfg_text = read_file(CONFFILE) or ""
+	end
+	return _req_cfg_text
+end
+
+function drop_req_config()
+	_req_cfg = nil
+	_req_cfg_loaded = false
+	_req_cfg_text = nil
+end
+
+function req_nodes()
+	if not _req_nodes_loaded then
+		_req_nodes = read_json(NODESFILE)
+		_req_nodes_loaded = true
+	end
+	return _req_nodes
+end
+
+function drop_req_nodes()
+	_req_nodes = nil
+	_req_nodes_loaded = false
+	_req_submap = nil
+end
+
 -- ---------- 分流方案 A/B（不重启切换） ----------
 -- 国外流量规则（geosite geolocation-!cn）与 route.final 改指 scheme 选择器，
 -- 切换只调 clash_api 改选择器的当前选中，不改配置、不重启。
@@ -141,19 +199,46 @@ end
 -- 以前每处各自 curl（traffic 一次轮询发 4 次 /proxies + 1 次 /connections）。
 -- 改成每请求只抓一次：模块级缓存 + 入口复位（page/action 开头清掉，
 -- 保证跨请求不拿旧数据；PUT 改选择器、重启服务后立即失效，读回时不读脏数据）。
+-- O2：再加 /tmp 文件缓存（TTL 10 秒），一次打开页面里 page 请求与 traffic
+-- 轮询共用一次下载 + 解析；文件只由 clash_proxies_doc() 读写，PUT/重启走
+-- clash_proxies_invalidate() 连文件一起失效，入口复位不删文件。
 local _proxies_doc = nil
 local _conns_doc = nil
 local function clash_cache_reset()
 	_proxies_doc = nil
 	_conns_doc = nil
 end
+-- O2：PUT 改选择器 / 服务重启后，/proxies 文件缓存也须失效，否则读回 now 时
+-- 会读到 PUT 前的旧文档而误报“切换未生效”。只清请求内缓存不够，须连文件一起删。
+-- 注意：page()/action() 入口的 clash_cache_reset() 刻意不删文件——一次打开页面
+-- 里 page 请求与 traffic 轮询正是靠该文件共用一次下载（TTL 10 秒）。
+local function clash_proxies_invalidate()
+	clash_cache_reset()
+	os.remove(PROXIES_CACHE)
+end
 local function clash_proxies_doc()
 	if _proxies_doc then return _proxies_doc end
+	-- O2：跨请求共享（一次打开页面：page 请求抓一次写文件，10 秒内的 traffic
+	-- 轮询直接读文件，不再 curl）；文件破损/过期/无 ts 时回落到 curl。
+	local now = os.time()
+	local cached = read_file(PROXIES_CACHE)
+	if cached and cached ~= "" then
+		local ok, doc = pcall(jsonc.parse, cached)
+		if ok and doc and doc.proxies then
+			local ts = tonumber(doc.ts)
+			if ts and (now - ts) <= PROXIES_TTL then
+				_proxies_doc = doc
+				return doc
+			end
+		end
+	end
 	local sys = require("luci.sys")
 	local body = sys.exec("curl -s --max-time 5 http://" .. CLASH_API .. "/proxies 2>/dev/null") or ""
 	if body == "" then return nil end
 	local ok, doc = pcall(jsonc.parse, body)
 	if not ok or not doc or not doc.proxies then return nil end
+	doc.ts = now
+	write_file(PROXIES_CACHE, jsonc.stringify(doc))
 	_proxies_doc = doc
 	return doc
 end
@@ -190,7 +275,7 @@ local function clash_set_scheme(target)
 	if code ~= "204" and code ~= "200" then
 		return false, "clash_api 返回 HTTP " .. (code ~= "" and code or "无响应")
 	end
-	clash_cache_reset()  -- PUT 后缓存失效，读回 now 时重新抓
+	clash_proxies_invalidate()  -- PUT 后缓存失效（含 /proxies 文件缓存），读回 now 时重新抓
 	local now = clash_scheme_now()
 	if now ~= target then
 		return false, "切换未生效（当前仍为 " .. (now or "未知") .. "）"
@@ -224,8 +309,11 @@ local function sb_running()
 	return sb_run_pid() ~= nil
 end
 
-local function current_scheme()
-	local cfg = read_json(CONFFILE)
+-- no_api=true 时不读 Clash API（O1：page() 渲染不阻塞在 /proxies 上），
+-- 只按配置 default 推断方案；面板自身的切换/锁定流程都会同步写 default，
+-- 故配置 default 与运行态一致（外部直接调 API 改选择器的罕见情况除外）。
+local function current_scheme(no_api)
+	local cfg = req_config()
 	if not cfg then return nil end
 	local idx = foreign_rule_index(cfg)
 	if not idx then return nil end
@@ -238,7 +326,7 @@ local function current_scheme()
 		-- 已迁移到开关结构：route-scheme 开关的成员只有 {manual, scheme}，
 		-- 选中 scheme 时要再读一层 scheme 选择器（warp-masque/warp-quic/other）才能定 a/b/q。
 		local sys = require("luci.sys")
-		if sb_running() then
+		if not no_api and sb_running() then
 			local now = clash_proxy_now("route-scheme")
 			if now == "manual" then return "manual" end
 			if now == "scheme" then
@@ -264,7 +352,7 @@ local function current_scheme()
 	if out ~= SCHEME_TAG then return nil end
 	-- 国外规则指 scheme 选择器：以 clash_api 的当前选中为准
 	local sys = require("luci.sys")
-	if sb_running() then
+	if not no_api and sb_running() then
 		local now = clash_scheme_now()
 		if now == "warp-masque" then return "a" end
 		if now == "warp-quic" then return "q" end
@@ -323,6 +411,8 @@ end
 
 -- 校验并原子替换配置；返回 true/false, errmsg
 local function save_config_checked(cfg_table)
+	-- O3：配置即将改写，清掉当次请求内的配置缓存，后续读取重新解析磁盘文件
+	drop_req_config()
 	local text = jsonc.stringify(cfg_table, true)
 	if not text or text == "" then return false, "生成配置失败（JSON 序列化为空）。" end
 	if #text > MAX_CONFIG then return false, "配置过大（超过 512 KiB），未保存。" end
@@ -350,9 +440,9 @@ local function build_backup()
 		format = "sing-box-backup",
 		version = 1,
 		created_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
-		config = read_json(CONFFILE),
+		config = req_config(),
 		subscriptions = read_json(SUBSFILE),
-		nodes = read_json(NODESFILE),
+		nodes = req_nodes(),
 		manual_nodes = read_file(MANUAL_NODES_FILE) or "",
 		uci = {
 			enabled = uci:get("sing-box", "main", "enabled") or "0",
@@ -400,7 +490,7 @@ end
 --（Lua 的 local 只在声明之后可见；同 get_manual_nodes_list / rebuild_outbounds 的做法）
 local manual_is_locked
 
-local function get_state()
+local function get_state(no_api)
 	local uci = require("luci.model.uci").cursor()
 	local sys = require("luci.sys")
 	local running = sb_running()
@@ -449,8 +539,16 @@ local function get_state()
 		chk.version = sb_version
 		write_file(CHECK_CACHE, jsonc.stringify(chk))
 	end
-	local config_text = read_file(conffile) or ""
-	local cfg = read_json(conffile)
+	-- O3：config.json 一次请求只解析一次（conffile 为默认路径时走请求内缓存；
+	-- 自定义 conffile 路径时仍直接读，避免缓存串路径）
+	local config_text, cfg
+	if conffile == CONFFILE then
+		config_text = req_config_text()
+		cfg = req_config()
+	else
+		config_text = read_file(conffile) or ""
+		cfg = read_json(conffile)
+	end
 	local n_out = 0
 	local n_rules = 0
 	local default_out = ""
@@ -475,7 +573,7 @@ local function get_state()
 		socks = socks, tun0 = tun0, check_ok = check_ok, config_text = config_text,
 		n_out = n_out, n_rules = n_rules, default_out = default_out,
 		lat_google = lat_google, lat_yt = lat_yt, lat_baidu = lat_baidu, lat_github = lat_github,
-		scheme = current_scheme(), sub_auto = sub_auto_enabled(),
+		scheme = current_scheme(no_api), sub_auto = sub_auto_enabled(),
 		manual_locked = manual_is_locked(cfg),
 		sub_log = sub_refresh_log_tail(),
 		scheme_a_name = scheme_a_name, scheme_b_name = scheme_b_name, scheme_q_name = scheme_q_name,
@@ -532,6 +630,76 @@ local function try_finish_latency()
 	os.remove(LAT_LOCK)
 	write_file(LAT_CACHE, jsonc.stringify(doc))
 	return doc
+end
+
+-- 网络健康探针（状态文字，非红绿灯告警：IPv6 直连 Cloudflare 常年被墙不通，
+-- 亮红灯会永久红灯；只显示每路通/不通 + 延迟，供人判断）。
+-- 触发方式：detached shell 跑 4 个并行 curl（& + wait，总耗时取最慢一个，约 8 秒内），
+-- 结果写临时文件，完成后 touch done 标记；traffic 轮询里由 try_finish_health 组装写缓存。
+-- 不用 fork（uhttpd 下 fork 会复制 stdout 缓冲，见 trigger_latency_refresh）。
+-- 临时文件：/tmp/sb-health-a/b/c/d（各路 "http_code time_total"），/tmp/sb-health-done（完成标记）
+-- 全局函数（不加 local）：action() 的 upvalue 已满 58/60，全局查找不占 upvalue（同 trigger_ping_refresh）。
+-- 探针（curl -w 输出 http_code：000/失败或非 2xx/3xx 一律记不通，只认 2xx/3xx 为通）：
+--   a IPv6 直连百度（预期通）、b IPv6 直连 Cloudflare（预期不通，GFW 墙）、
+--   c IPv4 经代理 Cloudflare（走 sing-box SOCKS 127.0.0.1:1080，预期通）、d IPv4 直连百度（对照）。
+function trigger_health_refresh()
+	local sys = require("luci.sys")
+	-- 锁文件防并发刷新（30 秒过期）
+	local f = io.open(HEALTH_LOCK, "r")
+	if f then
+		local t = tonumber((f:read("*a") or ""):match("%d+"))
+		f:close()
+		if t and (os.time() - t) < 30 then return false end
+	end
+	if not write_file(HEALTH_LOCK, tostring(os.time())) then return false end
+	sys.call(
+		"( rm -f " .. HEALTH_TMP .. "a " .. HEALTH_TMP .. "b " .. HEALTH_TMP .. "c " .. HEALTH_TMP .. "d " .. HEALTH_DONE .. "; " ..
+		"curl -6 -o /dev/null -s -w '%{http_code} %{time_total}' --max-time 5 https://www.baidu.com/ 2>/dev/null > " .. HEALTH_TMP .. "a & " ..
+		"curl -6 -o /dev/null -s -w '%{http_code} %{time_total}' --max-time 5 https://www.cloudflare.com/ 2>/dev/null > " .. HEALTH_TMP .. "b & " ..
+		"curl -4 -o /dev/null -s -w '%{http_code} %{time_total}' --socks5-hostname 127.0.0.1:1080 --max-time 8 https://www.cloudflare.com/ 2>/dev/null > " .. HEALTH_TMP .. "c & " ..
+		"curl -4 -o /dev/null -s -w '%{http_code} %{time_total}' --max-time 5 https://www.baidu.com/ 2>/dev/null > " .. HEALTH_TMP .. "d & wait; " ..
+		"touch " .. HEALTH_DONE .. " ) >/dev/null 2>&1 &")
+	return true
+end
+
+-- 后台探针完成时（done 标记存在），把临时文件组装成缓存并清理；
+-- 读完临时文件后二次确认 done 标记还在（防并发覆盖，见 try_finish_latency）。未完成返回 nil。
+-- 返回 { v6_baidu = "0.28" 或 "", v6_cf = ..., v4_proxy_cf = ..., v4_baidu = ..., ts = ... }（"" = 不通）。
+function try_finish_health()
+	local f = io.open(HEALTH_DONE, "r")
+	if not f then return nil end
+	f:close()
+	local function rd(path)
+		local s = read_file(path) or ""
+		s = s:gsub("%s+$", "")
+		local code, t = s:match("^(%d+)%s+([%d%.]+)$")
+		code = tonumber(code)
+		if code and code >= 200 and code < 400 and t then return t end
+		return ""
+	end
+	local doc = { v6_baidu = rd(HEALTH_TMP .. "a"), v6_cf = rd(HEALTH_TMP .. "b"), v4_proxy_cf = rd(HEALTH_TMP .. "c"), v4_baidu = rd(HEALTH_TMP .. "d"), ts = os.time() }
+	f = io.open(HEALTH_DONE, "r")
+	if not f then return nil end
+	f:close()
+	os.remove(HEALTH_DONE)
+	os.remove(HEALTH_TMP .. "a")
+	os.remove(HEALTH_TMP .. "b")
+	os.remove(HEALTH_TMP .. "c")
+	os.remove(HEALTH_TMP .. "d")
+	os.remove(HEALTH_LOCK)
+	write_file(HEALTH_CACHE, jsonc.stringify(doc))
+	return doc
+end
+
+-- traffic 轮询用的健康快照（全局函数：action() 里只调它，不直接碰 HEALTH_CACHE/HEALTH_TTL，
+-- 否则两个 chunk 局部常量会各占一个 action() upvalue，58/60 将顶满 60/60）。
+-- 后台探针已完成的组装进缓存；缓存过期（60 秒）时触发一次后台刷新，约 8 秒后下一轮 poll 带回新值。
+function health_for_traffic()
+	local health = try_finish_health() or read_json(HEALTH_CACHE)
+	if not health or not health.ts or (os.time() - health.ts) >= HEALTH_TTL then
+		trigger_health_refresh()
+	end
+	return health or { v6_baidu = "", v6_cf = "", v4_proxy_cf = "", v4_baidu = "", ts = 0 }
 end
 
 -- ping 兜底（节点无代理延迟时，显示服务器 ICMP ping，供参考；不代表节点可用）
@@ -625,21 +793,24 @@ end
 
 -- ---------- 节点 ----------
 local function get_nodes()
-	local doc = read_json(NODESFILE)
+	local doc = req_nodes()
 	if not doc then return nil end
 	return doc
 end
 
 -- 节点 tag -> 订阅名（nodes.json 的 nodes[] 里有 sub 字段；节点名本身不可靠，
 -- 如 fy 节点是订阅原始名 "🇲🇴 澳门｜MO 02"，不带 fy- 前缀，不能靠名字前缀判断订阅）
+-- O3：nodes.json 一次请求只建一次映射（随 req_nodes 缓存，写 nodes.json 时连同清掉）
 local function node_sub_map()
-	local doc = read_json(NODESFILE)
+	if _req_submap then return _req_submap end
+	local doc = req_nodes()
 	local m = {}
 	if doc and doc.nodes then
 		for _, n in ipairs(doc.nodes) do
 			if n.tag and n.sub and n.sub ~= "" then m[n.tag] = n.sub end
 		end
 	end
+	_req_submap = m
 	return m
 end
 
@@ -778,12 +949,12 @@ end
 -- 与节点页“当前选中节点”表同源（都取 clash_groups() 的 now），两处说法一致。
 -- groups 为 clash_groups() 的返回值；scheme_now 为 clash_scheme_now() 的返回值。
 -- 返回 { scheme_kind="group"|"warp", scheme_label, scheme_node, scheme_sub, scheme_delay,
---         ai_label="美国组", ai_node, ai_sub, ai_delay }；缺关键数据时返回 nil。
+--         ai_label="跟随方案"|"手动锁定"|"美国组", ai_node, ai_sub, ai_delay }；缺关键数据时返回 nil。
 -- scheme_sub/ai_sub 取自对应组的 sub（nodes.json 的 tag->订阅映射，与节点页表同源）；
 -- scheme=warp-masque/warp-quic 时 scheme_sub 为 ""（warp 不是订阅节点，不画徽章）。
 -- AI 组域名列表（从 config.json 的 AI 规则读，含 openai.com 的那条就是 AI 规则；改配置后下次 traffic 轮询自动带回新列表）
 local function ai_domains_from_cfg()
-	local cfg = read_json(CONFFILE)
+	local cfg = req_config()
 	if not cfg or not cfg.route or not cfg.route.rules then return {} end
 	for _, r in ipairs(cfg.route.rules) do
 		if r.domain_suffix and r.outbound == "route-us" then
@@ -816,12 +987,41 @@ local function clash_summary(groups, scheme_now)
 		s.scheme_sub = g.sub or ""
 		s.scheme_delay = g.delay
 	end
-	local us = by_name["us"]
-	if not us then return nil end
-	s.ai_label = "美国组"
-	s.ai_node = (us.now ~= nil and us.now ~= "") and us.now or "—"
-	s.ai_sub = us.sub or ""
-	s.ai_delay = us.delay
+	-- AI 跟随方案：route-us 已改指 scheme，AI 实际走 scheme 的当前出口；
+	-- us 组只剩延迟探针，不再是 AI 的路径。
+	local ru = clash_proxy_now("route-us")
+	if ru == "scheme" then
+		s.ai_label = "跟随方案"
+		if scheme_now == "warp-masque" or scheme_now == "warp-quic" then
+			s.ai_node = scheme_now
+			s.ai_sub = ""
+			s.ai_delay = (by_name[scheme_now] and by_name[scheme_now].delay) or nil
+		else
+			local g = by_name[scheme_now]
+			if g then
+				s.ai_node = (g.now ~= nil and g.now ~= "") and g.now or "—"
+				s.ai_sub = g.sub or ""
+				s.ai_delay = g.delay
+			else
+				s.ai_node = scheme_now
+				s.ai_sub = ""
+				s.ai_delay = nil
+			end
+		end
+	elseif ru == "manual" then
+		s.ai_label = "手动锁定"
+		local m = clash_proxy_now("manual")
+		s.ai_node = (m ~= nil and m ~= "") and m or "—"
+		s.ai_sub = ""
+		s.ai_delay = nil
+	else
+		local us = by_name["us"]
+		if not us then return nil end
+		s.ai_label = "美国组"
+		s.ai_node = (us.now ~= nil and us.now ~= "") and us.now or "—"
+		s.ai_sub = us.sub or ""
+		s.ai_delay = us.delay
+	end
 	s.ai_domains = ai_domains_from_cfg()
 	return s
 end
@@ -1614,7 +1814,7 @@ local function clash_set_manual(node)
 	if code ~= "204" and code ~= "200" then
 		return false, "clash_api 返回 HTTP " .. (code ~= "" and code or "无响应")
 	end
-	clash_cache_reset()  -- PUT 后缓存失效，读回 now 时重新抓
+	clash_proxies_invalidate()  -- PUT 后缓存失效（含 /proxies 文件缓存），读回 now 时重新抓
 	local now = clash_manual_now()
 	if now ~= node then
 		return false, "切换未生效（当前仍为 " .. (now or "未知") .. "）"
@@ -1748,7 +1948,7 @@ function clash_set_proxy(tag, target)
 		local code = sys.exec("curl -s --max-time 5 -X PUT -H 'Content-Type: application/json' --data-binary @" .. tmp .. " -o /dev/null -w '%{http_code}' http://" .. CLASH_API .. "/proxies/" .. tag .. " 2>/dev/null") or ""
 		code = code:gsub("%s+$", "")
 		if code == "204" or code == "200" then
-			clash_cache_reset()
+			clash_proxies_invalidate()  -- PUT 后缓存失效（含 /proxies 文件缓存），读回 now 时重新抓
 			local now = clash_proxy_now(tag)
 			if now == target then
 				os.remove(tmp)
@@ -1889,12 +2089,17 @@ end
 
 function page()
 	clash_cache_reset()  -- 本请求内 /proxies 与 /connections 只抓一次
-	local st = get_state()
+	-- O1：首屏渲染不再同步等 Clash API（/proxies 最长 5 秒阻塞）：get_state(true)
+	-- 跳过 current_scheme() 的 live API 读（只按配置 default 推断方案），
+	-- 节点延迟 / ping 兜底 / 锁定节点 / 状态摘要 / 延迟历史快照一律不随首屏算，
+	-- 改由 traffic AJAX 回填（视图先画“测速中…”；摘要与锁定行 traffic 已会刷新；
+	-- 延迟历史快照改由 traffic 轮询做，首屏不再做）。
+	local st = get_state(true)
 	st.nodes = get_nodes()
 	st.subs = get_subs()
 	st.sub_ui = userinfo_display()
 	st.manual_nodes = get_manual_nodes_list()
-	local cfg = read_json(CONFFILE)
+	local cfg = req_config()
 	st.rules = (cfg and cfg.route and cfg.route.rules) or {}
 	st.custom_groups = (read_custom_groups() or {}).groups or {}
 	st.rules = filter_custom_group_rules(st.rules, st.custom_groups)
@@ -1903,16 +2108,6 @@ function page()
 	st.manual_now = nil
 	st.manual_sub = ""
 	st.manual_delay = nil
-	if st.running then
-		st.clash_lat = clash_latency()
-		st.ping_lat = ping_lat_for_page(ping_servers(st.nodes, st.clash_lat), st.clash_lat)
-		local mi = clash_manual_info()
-		if mi then st.manual_now = mi.now st.manual_sub = mi.sub st.manual_delay = mi.delay end
-		-- 状态页摘要（合并后；只在运行态传；锁定模式视图不渲染）
-		local groups = clash_groups()
-		st.summary = clash_summary(groups, clash_scheme_now())
-		latency_history_snapshot(clash_proxies_doc())
-	end
 	luci.template.render("sing-box/sing-box", st)
 end
 
@@ -2164,7 +2359,7 @@ local rebuild_outbounds
 -- 配置里已有的手动节点（nodes.json 里 sub=“手动”）跳过，改从文件重加，避免重复。
 local function rebuild_with_manual()
 	local submap = node_sub_map()
-	local cfg = read_json(CONFFILE)
+	local cfg = req_config()
 	local all_nodes = {}
 	if cfg and cfg.outbounds then
 		for _, ob in ipairs(cfg.outbounds) do
@@ -2236,7 +2431,7 @@ end
 -- （锁定的节点被订阅移除时为 {removed = 旧节点, fallback = 新节点}，否则 nil）。
 -- all_nodes 里的 outbound 可带 _sub（订阅名，仅用于 nodes.json，写配置前剥离）。
 function rebuild_outbounds(all_nodes)
-	local cfg = read_json(CONFFILE)
+	local cfg = req_config()
 	if not cfg then return false, "读取现有配置失败。", nil end
 	local groups = {us = {}, hk = {}, jp = {}, tw = {}, sg = {}, other = {}, apro = {}}
 	local kept = {}
@@ -2374,6 +2569,8 @@ function rebuild_outbounds(all_nodes)
 		nodes = nodes_list,
 	}
 	write_file(NODESFILE, jsonc.stringify(nodes_doc, true))
+	-- O3：nodes.json 已换盘，清掉当次请求内的节点缓存再渲染
+	drop_req_nodes()
 	local stats = {total = #kept}
 	for _, g in ipairs({"us", "hk", "jp", "tw", "sg", "other", "apro"}) do stats[g] = #groups[g] end
 	return true, nil, stats, fb_info
@@ -2393,7 +2590,7 @@ function refresh_all_subscriptions()
 	-- 旧节点：按订阅归属（先查 nodes.json 的 tag->订阅映射，查不到再回落到名字前缀）
 	local old_by_sub = {}
 	local submap = node_sub_map()
-	local old_cfg = read_json(CONFFILE)
+	local old_cfg = req_config()
 	if old_cfg and old_cfg.outbounds then
 		for _, ob in ipairs(old_cfg.outbounds) do
 			if (ob.type == "vless" or ob.type == "trojan" or ob.type == "anytls" or ob.type == "hysteria2") and ob.tag then
@@ -2442,6 +2639,18 @@ function refresh_all_subscriptions()
 			if n > 0 then preserved[s.tag] = n end
 		else
 			local nodes = parse_subscription_text(text)
+			if #nodes == 0 then
+				-- Clash UA 拿到的是 Clash YAML / sing-box JSON 配置（无 vless:// 行，解析 0 节点）；
+				-- 换 v2rayNG UA 重拉一次取 base64 节点列表（userinfo 头仍用首轮 Clash UA 的，已保留）。
+				local tmp2 = "/tmp/sb-sub-fetch2.txt"
+				local rc2 = sys.call("curl -s --max-time 30 -A 'v2rayNG' -o " .. tmp2 .. " " .. qurl .. " 2>/dev/null")
+				local text2 = read_file(tmp2) or ""
+				os.remove(tmp2)
+				if rc2 == 0 and text2 ~= "" then
+					local nodes2 = parse_subscription_text(text2)
+					if #nodes2 > 0 then nodes = nodes2 end
+				end
+			end
 			per_sub[s.tag] = #nodes
 			if #nodes == 0 then
 				local n = keep_old(s.tag)
@@ -2519,7 +2728,7 @@ local function restart_preserve_autostart()
 	if enabled ~= "1" then
 		sys.call("uci set sing-box.main.enabled='0'; uci commit sing-box; " .. INIT .. " disable")
 	end
-	clash_cache_reset()  -- 服务重启过，本请求内再读 clash_api 时重新抓
+	clash_proxies_invalidate()  -- 服务重启过，本请求内再读 clash_api 时重新抓（含 /proxies 文件缓存）
 	return ok and 0 or 1
 end
 
@@ -2813,7 +3022,7 @@ function sub_edit_apply(old_tag, new_tag, new_url, new_ua)
 	sys.call("chmod 600 " .. SUBSFILE .. " 2>/dev/null")
 	-- 2. 改名级联：nodes.json 的 sub 字段＋订阅汇总 tag；userinfo 的 key（节点名/tag 不动，是提供方原名）
 	if tag_changed then
-		local ndoc = read_json(NODESFILE)
+		local ndoc = req_nodes()
 		if ndoc then
 			if ndoc.nodes then
 				for _, n in ipairs(ndoc.nodes) do
@@ -2826,6 +3035,8 @@ function sub_edit_apply(old_tag, new_tag, new_url, new_ua)
 				end
 			end
 			write_file(NODESFILE, jsonc.stringify(ndoc, true))
+			-- O3：nodes.json 已换盘（改名级联），清掉当次请求内的节点缓存
+			drop_req_nodes()
 		end
 		local ui = get_userinfo()
 		if ui[old_tag] ~= nil then
@@ -2929,7 +3140,12 @@ function action()
 		end)
 	end
 	local act = http.formvalue("action") or ""
-	local st = get_state()
+	-- O3：latency / traffic 是纯读 AJAX，用不到 st，跳过完整 get_state()
+	-- （约 10 次 shell 外调 + 配置解析 + 整份配置文本读取）
+	local st
+	if act ~= "latency" and act ~= "traffic" then
+		st = get_state()
+	end
 
 	if act == "start" then
 		local rc = sys.call("uci set sing-box.main.enabled='1' && uci commit sing-box && " .. INIT .. " enable && " .. INIT .. " start")
@@ -2966,7 +3182,7 @@ function action()
 		elseif not domain:match("^[a-z0-9][a-z0-9%.%-]*[a-z0-9]$") or not domain:find(".", 1, true) then
 			res.msg = "域名格式不正确（如 example.com）。"
 		else
-			local cfg = read_json(CONFFILE)
+			local cfg = req_config()
 			if not cfg or not cfg.route or not cfg.route.rules then
 				res.msg = "读取配置失败。"
 			else
@@ -3057,7 +3273,7 @@ function action()
 						if not seen[d] then seen[d] = true uniq[#uniq + 1] = d end
 					end
 					domains = uniq
-					local cfg = read_json(CONFFILE)
+					local cfg = req_config()
 					if not cfg then
 						res.msg = "读取配置失败。"
 					else
@@ -3098,7 +3314,7 @@ function action()
 			if not idx then
 				res.msg = "组不存在。"
 			else
-				local cfg = read_json(CONFFILE)
+				local cfg = req_config()
 				if not cfg then
 					res.msg = "读取配置失败。"
 				else
@@ -3135,7 +3351,7 @@ function action()
 			elseif grp.outbound == outbound then
 				res.msg = "出口未变。"
 			else
-				local cfg = read_json(CONFFILE)
+				local cfg = req_config()
 				if not cfg then
 					res.msg = "读取配置失败。"
 				else
@@ -3186,7 +3402,7 @@ function action()
 			if not grp then
 				res.msg = "组不存在。"
 			else
-				local cfg = read_json(CONFFILE)
+				local cfg = req_config()
 				if not cfg then
 					res.msg = "读取配置失败。"
 				else
@@ -3267,11 +3483,19 @@ function action()
 	elseif act == "traffic" then
 		-- 当前选中节点 + 实时连接：返回 JSON，页面用 AJAX 刷新
 		local doc = { groups = clash_groups() or {}, connections = clash_connections() or {} }
+		-- O1：节点延迟（node_lat）由 clash_latency() 经 O2 共享缓存取（复用本次已抓
+		-- 的 /proxies 文档，不新增请求）；ping 兜底随同回填，首屏不再同步算。
+		local latmap = clash_latency() or {}
+		doc.node_lat = latmap
+		doc.ping_lat = ping_lat_for_page(ping_servers(get_nodes(), latmap), latmap)
+		-- 网络健康：后台探针已完成的组装进缓存（traffic 10 秒轮询带回，首屏不阻塞）；
+		-- 缓存过期（60 秒）时触发一次后台刷新，约 8 秒后下一轮 poll 带回新值。
+		doc.health = health_for_traffic()
 		-- 状态页摘要用（traffic 轮询带回，10 秒刷新）；节点页表仍用 doc.groups
 		doc.summary = clash_summary(doc.groups, clash_scheme_now())
 		-- 锁定态“当前模式”行的订阅/延迟也随这路刷新走（不用锁定那一刻的快照）；
 		-- 只在真正锁定时才回 manual，避免未锁定也覆盖 A/B 行
-		local tcfg = read_json(CONFFILE)
+		local tcfg = req_config()
 		if tcfg and manual_is_locked(tcfg) then
 			local mi = clash_manual_info()
 			if mi then doc.manual = mi end
@@ -3310,7 +3534,7 @@ function action()
 		if not host then
 			resp.error = "请输入域名或 URL（如 www.google.com 或 https://www.youtube.com/）。暂不支持纯 IP。"
 		else
-			local cfg = read_json(CONFFILE)
+			local cfg = req_config()
 			if not cfg then
 				resp.error = "读取配置失败。"
 			else
@@ -3357,6 +3581,8 @@ function action()
 				local rc = sys.call(PROG .. " check -c " .. TMPFILE .. " >" .. CHECKOUT .. " 2>&1")
 				if rc == 0 then
 					sys.call("mv " .. TMPFILE .. " " .. CONFFILE)
+					-- O3：配置已换盘，清掉当次请求内的配置缓存再取状态
+					drop_req_config()
 					st = get_state()
 					st.message = "配置已保存并通过校验。"
 				else
@@ -3408,6 +3634,8 @@ function action()
 					end
 					if type(backup.nodes) == "table" then
 						write_file(NODESFILE, jsonc.stringify(backup.nodes, true))
+						-- O3：nodes.json 已换盘，清掉当次请求内的节点缓存再渲染
+						drop_req_nodes()
 					end
 					-- 恢复手动节点（有才写；不恢复它的话下次订阅刷新会把手动节点清掉）
 					if type(backup.manual_nodes) == "string" then
@@ -3680,7 +3908,7 @@ function action()
 		if want ~= "a" and want ~= "b" and want ~= "q" then
 			resp.error = "方案参数错误。"
 		else
-			local cfg = read_json(CONFFILE)
+			local cfg = req_config()
 			if not cfg then
 				resp.error = "读取配置失败。"
 			elseif manual_is_locked(cfg) then
@@ -3796,7 +4024,7 @@ function action()
 		if value == "" then
 			st.errmsg = "匹配值不能为空，未添加。"
 		else
-			local cfg = read_json(CONFFILE)
+			local cfg = req_config()
 			if not cfg then
 				st.errmsg = "读取配置失败。"
 			else
@@ -3843,7 +4071,7 @@ function action()
 		end
 	elseif act == "rule_del" then
 		local idx = tonumber(http.formvalue("idx") or "")
-		local cfg = read_json(CONFFILE)
+		local cfg = req_config()
 		if not cfg or not cfg.route or not cfg.route.rules then
 			st.errmsg = "读取配置失败。"
 		elseif not idx or idx < 1 or idx > #cfg.route.rules then
@@ -3859,7 +4087,7 @@ function action()
 	elseif act == "rule_move" then
 		local idx = tonumber(http.formvalue("idx") or "")
 		local dir = http.formvalue("dir") or "up"
-		local cfg = read_json(CONFFILE)
+		local cfg = req_config()
 		if not cfg or not cfg.route or not cfg.route.rules then
 			st.errmsg = "读取配置失败。"
 		elseif not idx or idx < 1 or idx > #cfg.route.rules then
@@ -3893,7 +4121,7 @@ function action()
 		elseif not st.running then
 			resp.error = "服务未运行，请先启动 sing-box。"
 		else
-			local cfg = read_json(CONFFILE)
+			local cfg = req_config()
 			if not cfg then
 				resp.error = "读取配置失败。"
 			else
@@ -3916,7 +4144,7 @@ function action()
 							resp.error = "迁移后重启失败（init 脚本返回码 " .. tostring(rc) .. "），请用 SSH 检查。"
 						else
 							did_migrate_restart = true
-							cfg = read_json(CONFFILE)
+							cfg = req_config()
 							if not cfg then resp.error = "迁移后读取配置失败，请刷新页面后重试。" end
 						end
 					end
@@ -3967,7 +4195,7 @@ function action()
 	elseif act == "restore_auto" then
 		-- 恢复自动选择：已迁移时只调 clash_api 把 3 个开关拨回自动目标，不重启；
 		-- 服务未运行时跳过 API、只改配置；未迁移时走旧路（改配置＋重启一次）。
-		local cfg = read_json(CONFFILE)
+		local cfg = req_config()
 		if not cfg then
 			st.errmsg = "读取配置失败。"
 		elseif not manual_is_locked(cfg) then
@@ -4033,24 +4261,15 @@ function action()
 
 	st.nodes = get_nodes()
 	st.subs = get_subs()
-	local cfg = read_json(CONFFILE)
+	local cfg = req_config()
 	st.rules = (cfg and cfg.route and cfg.route.rules) or {}
 	st.custom_groups = (read_custom_groups() or {}).groups or {}
 	st.rules = filter_custom_group_rules(st.rules, st.custom_groups)
+	-- O1：同 page()，POST 后重渲染不再同步等 Clash API，延迟/摘要/锁定行由 traffic AJAX 回填
 	st.clash_lat = nil
 	st.ping_lat = {}
 	st.manual_now = nil
 	st.manual_sub = ""
 	st.manual_delay = nil
-	if st.running then
-		st.clash_lat = clash_latency()
-		st.ping_lat = ping_lat_for_page(ping_servers(st.nodes, st.clash_lat), st.clash_lat)
-		local mi = clash_manual_info()
-		if mi then st.manual_now = mi.now st.manual_sub = mi.sub st.manual_delay = mi.delay end
-		-- 状态页摘要（合并后；POST 后重渲染路径，与 page() 同口径）
-		local groups = clash_groups()
-		st.summary = clash_summary(groups, clash_scheme_now())
-		latency_history_snapshot(clash_proxies_doc())
-	end
 	luci.template.render("sing-box/sing-box", st)
 end

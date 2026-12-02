@@ -1,0 +1,83 @@
+#!/bin/sh
+# 99-roaming - 802.11r/k/v on every AP-mode wifi-iface. Idempotent.
+#
+# Placement (Files overlay): files/etc/uci-defaults/99-roaming
+# Mode: 0644 is enough - /etc/init.d/boot SOURCES uci-defaults scripts
+#   (( . "./$file" ) && rm -f "$file"), exec bit is NOT required.
+#   0755 also works. The file is deleted after a successful (exit 0) run.
+#
+# Runs at first boot (START=10), AFTER /sbin/wifi config has generated
+# /etc/config/wireless, so wifi-iface sections already exist (verified in
+# ImmortalWrt 24.10 package/base-files/files/etc/init.d/boot: wifi config
+# is line 55, uci_apply_defaults is line 56). Number 99 makes it run after
+# any lower-numbered script that creates the SSIDs/keys.
+#
+# TOUCHES ONLY roaming options. Never sets ssid / key / encryption /
+# channel / disabled. mobility_domain is DERIVED from the (read-only) ssid:
+# first 4 hex chars of md5("<ssid>\n") - the exact formula hostapd.sh
+# (wifi-scripts) uses as its own default. Same ssid => same domain
+# automatically; different ssid => different domain automatically.
+# nasid is "ft-<section-name>", unique per BSS on this box.
+#   Multi-AP caveat: if this image is ever used on two APs sharing an
+#   SSID, give each AP distinct nasids (e.g. derive from the BSSID/MAC).
+#
+# ft_psk_generate_local is 1 only for PSK encryption; for SAE/mixed it
+# must be 0 (hostapd.sh defaults it to 0 for non-psk auth). Both firmwares
+# here use psk2, so the deployed value is 1.
+# pmk_r1_push / r0kh / r1kh / r0_key_lifetime / r1_key_holder are NOT set:
+# hostapd.sh only reads them when ft_psk_generate_local=0, so with PSK
+# they are dead config.
+# There is NO ieee80211v UCI option in these versions: hostapd.sh has no
+# config_add for it, setting it is silently ignored. 802.11v is
+# bss_transition (+ optional wnm_sleep_mode / time_advertisement).
+
+. /lib/functions.sh
+
+set_iface_roaming() {
+	local sec="$1" mode enc ssid md nasid ft
+	config_get mode "$sec" mode
+	[ "$mode" = "ap" ] || return 0
+	config_get ssid "$sec" ssid
+	[ -n "$ssid" ] || return 0
+	config_get enc "$sec" encryption
+	case "$enc" in
+		*psk*) ft=1 ;;
+		*)     ft=0 ;;
+	esac
+	md=$(echo "$ssid" | md5sum | cut -c1-4)
+	nasid="ft-$sec"
+
+	# --- 802.11r (Fast BSS Transition) ---
+	uci -q set "wireless.$sec.ieee80211r=1"
+	uci -q set "wireless.$sec.mobility_domain=$md"
+	uci -q set "wireless.$sec.nasid=$nasid"
+	uci -q set "wireless.$sec.ft_psk_generate_local=$ft"
+	uci -q set "wireless.$sec.ft_over_ds=0"
+	uci -q set "wireless.$sec.reassociation_deadline=20000"
+
+	# --- 802.11k (RRM) ---
+	uci -q set "wireless.$sec.ieee80211k=1"
+	uci -q set "wireless.$sec.rrm_neighbor_report=1"
+	uci -q set "wireless.$sec.rrm_beacon_report=1"
+
+	# --- 802.11v (WNM: BSS Transition Management) ---
+	uci -q set "wireless.$sec.bss_transition=1"
+	uci -q set "wireless.$sec.wnm_sleep_mode=1"
+
+	# hostapd default is 1 (disconnect on low ACK). 0 leaves disconnect
+	# decisions to usteer, so hostapd does not pre-empt steering.
+	uci -q set "wireless.$sec.disassoc_low_ack=0"
+}
+
+config_load wireless
+config_foreach set_iface_roaming wifi-iface
+uci -q commit wireless
+
+# usteer service: enable it (its /etc/config/usteer is baked in as a file).
+# enable only creates the /etc/rc.d symlink; it does not start anything
+# here, so no early-boot service-ordering side effect. The daemon itself
+# starts via rc.d (START=50) later in this same boot; if it ever misses
+# the first boot, one reboot (or /etc/init.d/usteer start) fixes it.
+[ -x /etc/init.d/usteer ] && /etc/init.d/usteer enable
+
+exit 0

@@ -335,7 +335,12 @@ jobs:
         # must not be required here.
         # NOTE: luci-app-autoreboot RESTORED 2026-11-22 (user correction:
         # wanted). It is back in the fail-fast list.
-        for pkg in luci-app-autoreboot luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn; do
+        # NOTE (2026-12-02 roaming build): usteer + wpad-openssl are in
+        # this list because the roaming feature depends on them; the
+        # NSS target defaults to wpad-basic-mbedtls (no 802.11k/v),
+        # so a silent drop of wpad-openssl would ship radios that
+        # cannot do 802.11k/v.
+        for pkg in luci-app-autoreboot luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn usteer wpad-openssl; do
           grep -q "^CONFIG_PACKAGE_${pkg}=y" .config || { echo "ERROR: CONFIG_PACKAGE_${pkg} dropped by defconfig"; exit 1; }
         done
         grep -q "^CONFIG_LUCI_LANG_zh_Hans=y" .config || { echo "ERROR: CONFIG_LUCI_LANG_zh_Hans dropped by defconfig"; exit 1; }

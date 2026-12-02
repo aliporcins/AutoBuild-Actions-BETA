@@ -338,6 +338,16 @@ function sbTab(id) {
 </div>
 <p class="sb-note">重新测 Google / YouTube / 国内（百度）/ GitHub 延迟（约几秒到十几秒，测速时按钮不可点）。</p>
 </div>
+<div class="sb-card">
+<div class="sb-card-head"><span class="sb-card-title">网络健康</span></div>
+<div class="sb-rt-grid">
+<div class="sb-rt-cell"><div class="sb-rt-label">IPv6 直连百度</div><div class="sb-rt-val" id="sb-health-v6-baidu">检测中…</div></div>
+<div class="sb-rt-cell"><div class="sb-rt-label">IPv6 直连 Cloudflare</div><div class="sb-rt-val" id="sb-health-v6-cf">检测中…</div></div>
+<div class="sb-rt-cell"><div class="sb-rt-label">IPv4 经代理 Cloudflare</div><div class="sb-rt-val" id="sb-health-v4-proxy-cf">检测中…</div></div>
+<div class="sb-rt-cell"><div class="sb-rt-label">IPv4 直连百度</div><div class="sb-rt-val" id="sb-health-v4-baidu">检测中…</div></div>
+</div>
+<p class="sb-note">只显示状态文字，不亮红绿灯：IPv6 直连 Cloudflare 常年被墙不通是正常现象，不代表网络故障；IPv6 不走代理，要看代理通不通只看“IPv4 经代理 Cloudflare”那一路。约 60 秒重测一次。</p>
+</div>
 <h3>运行数据</h3>
 <div class="sb-rt-grid">
 <div class="sb-rt-cell"><div class="sb-rt-label">上传</div><div class="sb-rt-val" id="sb-rt-up">—</div><div class="sb-rt-spark" id="sb-rt-up-spark"></div></div>
@@ -428,7 +438,7 @@ function sbTab(id) {
 <% local gcount = table.getn(glist) %>
 <% if gcount > 0 then %>
 <div class="sb-node-group" data-group="<%=gname%>">
-<% table.sort(glist, function(a, b) local la = (clash_lat and clash_lat[a.tag]) or 999999 local lb = (clash_lat and clash_lat[b.tag]) or 999999 return la < lb end) %>
+<% if clash_lat then table.sort(glist, function(a, b) local la = (clash_lat[a.tag]) or 999999 local lb = (clash_lat[b.tag]) or 999999 return la < lb end) end %>
 <h4><%=gname%>（<%=gcount%>）</h4>
 <table class="sb-table" id="sb-nodes-<%=g%>">
 <tr><th>节点</th><th>服务器</th><th>端口</th><th>传输</th><th>安全</th><th>订阅</th><th>延迟</th><th class="sb-col-act">操作</th></tr>
@@ -440,7 +450,7 @@ function sbTab(id) {
 <td data-label="传输"><%=pcdata(n.transport or "")%></td>
 <td data-label="安全"><%=pcdata(n.security or "")%></td>
 <td data-label="订阅"><%=pcdata(n.sub or "")%></td>
-<td data-label="延迟"><% if clash_lat and clash_lat[n.tag] then %><% local ms = clash_lat[n.tag] %><span class="<% if ms < 150 then %>sb-lat-ok<% elseif ms <= 300 then %>sb-lat-mid<% else %>sb-lat-bad<% end %>"><%=ms%> ms</span><% elseif clash_lat and next(clash_lat) then %><span class="sb-lat-bad">超时</span><% if ping_lat and ping_lat[n.server] then %> <span class="sb-ping">ping <%=ping_lat[n.server]%>ms</span><% end %><% else %><span class="sb-lat-bad">—</span><% end %> <span class="sb-spark" data-tag="<%=pcdata(n.tag)%>"></span></td>
+<td data-label="延迟"><% if running then %><span>测速中…</span><% else %><span class="sb-lat-bad">—</span><% end %> <span class="sb-spark" data-tag="<%=pcdata(n.tag)%>"></span></td>
 <td data-label="操作"><button type="button" class="cbi-button" data-manual-node="<%=pcdata(n.tag)%>" onclick="sbSetManual(this.getAttribute('data-manual-node'), this)"<% if manual_locked and manual_now and manual_now == n.tag then %> disabled="disabled"<% end %>><% if manual_locked and manual_now and manual_now == n.tag then %>已锁定<% else %>设为代理出口<% end %></button></td>
 </tr>
 <% end %>
@@ -884,6 +894,23 @@ local full_text = (r.source_ip_cidr and table.concat(r.source_ip_cidr, ",")) or 
 		}
 		h += ' · <span id="sb-mode-delay" class="' + latClass(delay) + '">' + (delay != null ? esc(delay) + 'ms' : '—') + '</span>';
 		modeEl.innerHTML = h;
+	}
+	// 锁定态横幅与节点表按钮（O1：首屏不再同步取 manual_now，traffic 回包的
+	// manual.now 到达后补画；只在锁定节点变化时画一次，之后 sbSetManual 自己管按钮态，
+	// 避免每 10 秒轮询重写按钮打断正在点的切换）。
+	var sbManualLockNow = null;
+	function sbRenderManualLock(now) {
+		if (!now || now === sbManualLockNow) return;
+		sbManualLockNow = now;
+		var nowEl = document.getElementById('sb-manual-now');
+		if (nowEl) nowEl.textContent = now;
+		var btns = document.querySelectorAll('#tab-nodes button[data-manual-node], #sb-manual-locked button[data-manual-node]');
+		for (var i = 0; i < btns.length; i++) {
+			var isNow = btns[i].getAttribute('data-manual-node') === now;
+			var label = btns[i].getAttribute('data-label') || '设为代理出口';
+			btns[i].textContent = isNow ? '已锁定' : label;
+			btns[i].disabled = isNow;
+		}
 	}
 	// 重新测速：服务端立即返回缓存值（不阻塞），后台并行重测；
 	// 先显示缓存，缓存旧了就每 2 秒轮询一次（最多约 16 秒），等后台刷新后自动更新。
@@ -1655,6 +1682,99 @@ local full_text = (r.source_ip_cidr and table.concat(r.source_ip_cidr, ",")) or 
 		xhr.send('action=trace&host=' + encodeURIComponent(host));
 	};
 
+	// O1：节点延迟由 traffic AJAX 回填：首屏先画“测速中…”，数据到了填数并按延迟重排
+	// （只在第一次拿到延迟数据时重排，之后刷新只更新数字，避免行来回跳动；
+	// 无延迟数据的行沉底，保持原相对顺序；重排后按展开状态重算前 5 行可见；
+	// 搜索/分组筛选进行中不重排，只填数，避免打乱筛选项；
+	// 延迟格含迷你折线 span（.sb-spark），填数时保留它，由 sbRenderSparks 随后填充；
+	// 服务未运行（groups 为空）且无延迟数据时填“—”，与旧首屏一致；
+	// 服务在运行但 urltest 尚无历史时保持“测速中…”）。
+	var sbNodeLatSorted = false;
+	function sbFillNodeLat(lat, ping, groups) {
+		if (!lat) return;
+		var hasGroups = !!(groups && groups.length > 0);
+		var hasLat = false;
+		for (var k in lat) { if (Object.prototype.hasOwnProperty.call(lat, k)) { hasLat = true; break; } }
+		var gnames = ['us', 'hk', 'jp', 'tw', 'sg', 'other', 'apro'];
+		var sorted = false;
+		for (var gi = 0; gi < gnames.length; gi++) {
+			var tbl = document.getElementById('sb-nodes-' + gnames[gi]);
+			if (!tbl) continue;
+			var items = [];
+			var rows = tbl.getElementsByTagName('tr');
+			for (var i = 0; i < rows.length; i++) {
+				var cell = rows[i].querySelector ? rows[i].querySelector('td[data-label="延迟"]') : null;
+				if (!cell) continue;
+				var tag = rows[i].getAttribute('data-name') || '';
+				var server = rows[i].getAttribute('data-server') || '';
+				items.push({ row: rows[i], cell: cell, idx: items.length, tag: tag, server: server, lat: Object.prototype.hasOwnProperty.call(lat, tag) ? lat[tag] : null });
+			}
+			if (items.length === 0) continue;
+			var anyLat = false;
+			for (var j = 0; j < items.length; j++) {
+				var ms = items[j].lat;
+				var spark = items[j].cell.querySelector('.sb-spark');
+				var sparkHtml = spark ? spark.outerHTML : '';
+				var latHtml;
+				if (ms != null) {
+					anyLat = true;
+					latHtml = '<span class="' + latClass(ms) + '">' + ms + ' ms</span>';
+				} else if (hasLat) {
+					latHtml = '<span class="sb-lat-bad">超时</span>';
+					if (ping && ping[items[j].server] != null) latHtml += ' <span class="sb-ping">ping ' + ping[items[j].server] + 'ms</span>';
+				} else if (hasGroups) {
+					continue;
+				} else {
+					latHtml = '<span class="sb-lat-bad">—</span>';
+				}
+				items[j].cell.innerHTML = latHtml + (sparkHtml ? ' ' + sparkHtml : '');
+			}
+			if (sbNodeLatSorted || !anyLat) continue;
+			if (typeof sbNodeFilterWasActive !== 'undefined' && sbNodeFilterWasActive) continue;
+			items.sort(function(a, b) {
+				var la = (a.lat == null) ? 999999 : a.lat;
+				var lb = (b.lat == null) ? 999999 : b.lat;
+				if (la !== lb) return la - lb;
+				return a.idx - b.idx;
+			});
+			var expanded = false;
+			var extra = tbl.querySelectorAll('.sb-node-extra');
+			for (var e = 0; e < extra.length; e++) {
+				if (extra[e].style.display !== 'none') { expanded = true; break; }
+			}
+			var parent = items[0].row.parentNode;
+			for (var m = 0; m < items.length; m++) {
+				var r = items[m].row;
+				if (expanded) {
+					r.style.display = '';
+				} else if (m < 5) {
+					r.classList.remove('sb-node-extra');
+					r.style.display = '';
+				} else {
+					if (!r.classList.contains('sb-node-extra')) r.classList.add('sb-node-extra');
+					r.style.display = 'none';
+				}
+				parent.appendChild(r);
+			}
+			sorted = true;
+		}
+		if (sorted) sbNodeLatSorted = true;
+	}
+	// 网络健康：traffic 轮询带回的探针结果填数；空值 = 不通，首屏/从未测过时显示“检测中…”
+	// 只显示状态文字，不做红绿报警（IPv6 直连 Cloudflare 常年被墙不通）。
+	function sbRenderHealth(h) {
+		var map = { 'sb-health-v6-baidu': h.v6_baidu, 'sb-health-v6-cf': h.v6_cf, 'sb-health-v4-proxy-cf': h.v4_proxy_cf, 'sb-health-v4-baidu': h.v4_baidu };
+		for (var id in map) {
+			var el = document.getElementById(id);
+			if (!el) continue;
+			var v = map[id];
+			if (v === undefined || v === null || v === '') {
+				el.textContent = (h.ts && h.ts > 0) ? '不通' : '检测中…';
+			} else {
+				el.textContent = '通 ' + parseFloat(v).toFixed(2) + 's';
+			}
+		}
+	}
 	function sbLoadTraffic() {
 		var txhr = new XMLHttpRequest();
 		txhr.open('GET', '<%=luci.dispatcher.build_url("admin", "services", "sing-box", "action")%>?action=traffic', true);
@@ -1682,9 +1802,16 @@ local full_text = (r.source_ip_cidr and table.concat(r.source_ip_cidr, ",")) or 
 				sbRenderGroupNow(d);
 				sbRenderConns();
 				sbRenderSwitches(d.switches);
+				// O1：节点延迟由这路回填（首屏只画“测速中…”）；填数在画迷你折线之前，折线随后补
+				if (d.node_lat) sbFillNodeLat(d.node_lat, d.ping_lat, d.groups);
+				// 网络健康探针结果由这路回填（首屏只画“检测中…”）
+				if (d.health) sbRenderHealth(d.health);
 				sbRenderSparks(d.lat_hist);
 				// 锁定态“当前模式”行的订阅/延迟跟着这路刷新走（urltest 每几分钟重测，不用锁定那一刻的快照）
-				if (d.manual && d.manual.now) sbRenderModeLock(d.manual.now, d.manual.sub || '', (d.manual.delay != null ? d.manual.delay : null));
+				if (d.manual && d.manual.now) {
+					sbRenderModeLock(d.manual.now, d.manual.sub || '', (d.manual.delay != null ? d.manual.delay : null));
+					sbRenderManualLock(d.manual.now);
+				}
 			} catch (e) {
 				if (gEl) gEl.textContent = '—（解析失败）';
 				if (cEl) cEl.textContent = '—（解析失败）';

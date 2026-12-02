@@ -11,8 +11,6 @@ start_service() {
 	config_load "$NAME"
 
 	local enabled user group conffile workdir ifaces
-	config_get_bool enabled "main" "enabled" "0"
-	[ "$enabled" -eq "1" ] || return 0
 
 	config_get user "main" "user" "root"
 	config_get conffile "main" "conffile"

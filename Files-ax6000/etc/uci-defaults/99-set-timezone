@@ -5,5 +5,12 @@
 # config_generate from the build inputs and are NOT touched here.
 uci set system.@system[0].timezone='CST-8'
 uci set system.@system[0].zonename='Asia/Shanghai'
+# NTP: China servers (2026-12-02 roaming build). The snapshot default is
+# 0-3.openwrt.pool.ntp.org; replace with the three required servers.
+# config_generate runs in preinit, so the system.ntp section exists here.
+uci -q delete system.ntp.server
+uci -q add_list system.ntp.server='ntp.tencent.com'
+uci -q add_list system.ntp.server='ntp1.aliyun.com'
+uci -q add_list system.ntp.server='ntp.ntsc.ac.cn'
 uci commit system
 exit 0

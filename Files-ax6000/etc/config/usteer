@@ -1,0 +1,43 @@
+# /etc/config/usteer - Xiaomi AX6000 (OpenWrt snapshot r39072, NSS, 3 radios)
+# Placement (Files overlay): files/etc/config/usteer  (mode 0644)
+# Same file as usteer-ax3000t except ssid_list - see that file for the
+# per-option commentary. Only the differences are noted here.
+#
+# *** READ THIS BEFORE BUILDING ***
+# Band steering and 802.11r roaming work per-SSID: usteer only steers
+# between BSSes with the SAME ssid (band_steering.c: strcmp on ssid,
+# target must be >= 4000 MHz), and a mobility domain only groups BSSes
+# of one ESS (one SSID). If the 3 radios really use 3 DIFFERENT SSIDs,
+# then:
+#   - no client can be steered between bands (each SSID steers only
+#     within itself, i.e. effectively nothing on a single AP), and
+#   - FT can only roam between BSSes sharing an SSID (here: none).
+#   In that case usteer + 802.11r are near-useless and the fix is to use
+#   ONE SSID on all three radios (same key), i.e. replace the three
+#   entries below with a single shared SSID.
+# If the "3 SSIDs" in the brief are in fact one shared SSID on 3 radios,
+# delete the extra list lines and keep one entry.
+
+config usteer
+	option network 'lan'
+	option syslog '1'
+	option local_mode '0'
+	option ipv6 '0'
+	option debug_level '2'
+	option enabled '1'
+	option sta_block_timeout '30000'
+	option max_neighbor_reports '8'
+	option band_steering_threshold '0'
+	option assoc_steering '1'
+	option probe_steering '0'
+	option signal_diff_threshold '8'
+	option roam_scan_snr '-65'
+	option aggressiveness '3'
+	option band_steering_interval '30000'
+	option band_steering_min_snr '-70'
+	option band_steering_signal_threshold '5'
+	option load_kick_enabled '0'
+
+	# One shared SSID 'AX6000' on all three radios (2026-12-02: merged
+	# from '5G-36'/'2.4G'/'5G-149' so 802.11r + usteer work across bands).
+	list ssid_list 'AX6000'
